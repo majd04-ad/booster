@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
@@ -68,6 +69,26 @@ func TestBdaddr(t *testing.T) {
 	}
 }
 
+func TestL2capAddrRaw(t *testing.T) {
+	t.Parallel()
+
+	addr, err := parseBdaddr("F1:2A:3B:4C:5D:6E")
+	require.NoError(t, err)
+	a := l2capAddr{psm: l2capPSMHIDControl, cid: l2capCIDATT, addr: addr, addrType: mgmtAddrLERandom}
+	rsa := a.raw()
+
+	// struct sockaddr_l2 as the kernel reads it: family, psm (LE), bdaddr
+	// (LE), cid (LE), bdaddr_type
+	b := (*[unix.SizeofSockaddrL2]byte)(unsafe.Pointer(&rsa))[:]
+	require.Equal(t, uint16(unix.AF_BLUETOOTH), binary.NativeEndian.Uint16(b))
+	require.Equal(t, []byte{0x11, 0x00}, b[2:4])
+	require.Equal(t, []byte{0x6e, 0x5d, 0x4c, 0x3b, 0x2a, 0xf1}, b[4:10])
+	require.Equal(t, []byte{0x04, 0x00}, b[10:12])
+	require.Equal(t, byte(mgmtAddrLERandom), b[12])
+
+	require.Equal(t, a, l2capAddrFromRaw(&rsa))
+}
+
 const testKey = "00112233445566778899AABBCCDDEEFF"
 
 func testBluetoothConfig() *InitBluetoothConfig {
@@ -110,6 +131,9 @@ func TestNewBtStack(t *testing.T) {
 	k := ad.classic[0]
 	require.Equal(t, `"Example Keyboard" (12:34:56:78:9A:BC)`, k.String())
 	require.Equal(t, uint8(4), k.linkKeyType)
+	require.Equal(t, k, s.classicKeyboard(ad.addr, k.addr))
+	require.Nil(t, k.record)
+	require.True(t, k.hostReconnects(), "until its record says otherwise")
 
 	require.Len(t, ad.le, 1)
 	le := ad.le[0]
@@ -403,8 +427,8 @@ func TestConfigureControllerKeysNotLoaded(t *testing.T) {
 	}
 }
 
-// A controller that goes away, as a USB one does when it resets, is set up
-// anew when it is back.
+// A controller that goes away, as a USB one does when it resets, takes the
+// loops waiting for its keyboards with it, and is set up anew when it is back.
 func TestControllerRemoved(t *testing.T) {
 	t.Parallel()
 
@@ -417,12 +441,31 @@ func TestControllerRemoved(t *testing.T) {
 
 	c := s.configureController(0)
 	require.NotNil(t, c)
+	classic := c.ad.classic[0]
+	classic.setConnected(true)
 
 	kernel.event(mgmtEvIndexRemoved, 0, nil)
 	select {
 	case <-c.gone:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the removal was not noticed")
+	}
+	require.Eventually(t, func() bool {
+		classic.mu.Lock()
+		defer classic.mu.Unlock()
+		return !classic.connected
+	}, 5*time.Second, time.Millisecond, "its sessions went with it")
+
+	// the loops of the controller that is gone end, without connecting
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		classic.reconnectLoop(c.ad.addr, c.gone)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the loops outlived their controller")
 	}
 
 	again := s.configureController(0)
@@ -446,6 +489,62 @@ func TestControllerRemoved(t *testing.T) {
 	}
 	kernel.mu.Unlock()
 	require.Equal(t, 1, off)
+}
+
+// The same keyboard can be bonded to two controllers, an internal one and a
+// dongle, with a key for each.
+func TestKeyboardOnTwoControllers(t *testing.T) {
+	t.Parallel()
+
+	const first, second = "00:1A:7D:DA:71:13", "00:1A:7D:DA:71:14"
+	keyboard := BluetoothDevice{
+		Address: "12:34:56:78:9A:BC",
+		Classic: &BluetoothClassic{LinkKey: testKey, LinkKeyType: 4},
+	}
+	s := newBtStack(&InitBluetoothConfig{Adapters: []BluetoothAdapter{
+		{Address: first, Devices: []BluetoothDevice{keyboard}},
+		{Address: second, Devices: []BluetoothDevice{keyboard}},
+	}})
+	m, kernel := newFakeKernel(t)
+	s.mgmt = m
+
+	var ks []*btClassic
+	for i, addr := range []string{first, second} {
+		kernel.mu.Lock()
+		kernel.info = controllerInfo(addr, mgmtSettingSSP|mgmtSettingBREDR)
+		kernel.mu.Unlock()
+		c := s.configureController(uint16(i))
+		require.NotNil(t, c)
+		require.Len(t, c.ad.classic, 1)
+		ks = append(ks, c.ad.classic[0])
+	}
+	require.NotSame(t, ks[0], ks[1])
+
+	// a connection belongs to the keyboard of the controller it came in on
+	for i, addr := range []string{first, second} {
+		local, _ := parseBdaddr(addr)
+		require.Same(t, ks[i], s.classicKeyboard(local, ks[i].addr))
+	}
+	other, _ := parseBdaddr("AA:BB:CC:DD:EE:FF")
+	require.Nil(t, s.classicKeyboard(other, ks[0].addr))
+
+	// and so does a disconnection
+	btGo(s.eventLoop)
+	ks[0].setConnected(true)
+	ks[1].setConnected(true)
+	ks[1].mu.Lock()
+	changed := ks[1].changed
+	ks[1].mu.Unlock()
+	w := ks[1].addr.wire()
+	kernel.event(mgmtEvDeviceDisconnected, 1, append(w[:], mgmtAddrBREDR, 0x13))
+	select {
+	case <-changed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the disconnection was not noticed")
+	}
+	ks[0].mu.Lock()
+	require.True(t, ks[0].connected, "the session on the other controller goes on")
+	ks[0].mu.Unlock()
 }
 
 func TestPairingIsTurnedDown(t *testing.T) {
@@ -474,6 +573,36 @@ func TestPairingIsTurnedDown(t *testing.T) {
 			t.Fatalf("event 0x%04x was not answered", tc.event)
 		}
 	}
+}
+
+func TestClassicConnectionState(t *testing.T) {
+	t.Parallel()
+
+	s := newBtStack(testBluetoothConfig())
+	m, kernel := newFakeKernel(t)
+	s.mgmt = m
+	btGo(s.eventLoop)
+
+	kernel.info = controllerInfo("00:1A:7D:DA:71:13", mgmtSettingSSP|mgmtSettingBREDR|mgmtSettingLE)
+	require.NotNil(t, s.configureController(0))
+
+	k := s.adapters[0].classic[0]
+	k.setConnected(true)
+	k.mu.Lock()
+	changed := k.changed
+	k.mu.Unlock()
+
+	// the kernel reporting the link down ends the session
+	w := k.addr.wire()
+	kernel.event(mgmtEvDeviceDisconnected, 0, append(w[:], mgmtAddrBREDR, 0x13))
+	select {
+	case <-changed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the disconnection was not noticed")
+	}
+	k.mu.Lock()
+	require.False(t, k.connected)
+	k.mu.Unlock()
 }
 
 func TestTrackClosesOnShutdown(t *testing.T) {
