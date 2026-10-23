@@ -8,6 +8,7 @@ create_uki() {
   local pkgbase="$2"
   local esp="$3"
   local initrd="/boot/booster-${pkgbase}.img"
+  local uki="${esp}/booster-${pkgbase}.efi"
   local osrel="/etc/os-release"
   local splash="/usr/share/systemd/bootctl/splash-arch.bmp"
 
@@ -15,7 +16,15 @@ create_uki() {
   microcodes=$(find /boot -name '*-ucode.img' -type f -printf "/boot/%f " | tr -d ' ')
 
   booster build --force --kernel-version "${kernel##/usr/lib/modules/}" "$initrd"
-  ukify --initrd="$microcodes" --initrd="$initrd" --linux="${kernel}/vmlinuz" --os-release="@${osrel}" --splash="$splash" --output="${esp}/booster-${pkgbase}.efi" build
+  ukify --initrd="$microcodes" --initrd="$initrd" --linux="${kernel}/vmlinuz" --os-release="@${osrel}" --splash="$splash" --output="$uki" build
+  # ukify creates the UKI readable by everyone, and an image that carries
+  # secrets, as the bond keys of Bluetooth keyboards are, is now part of it
+  if [[ "$(stat -c %a "$initrd")" == 600 ]]; then
+    chmod 600 "$uki"
+    if [[ "$(stat -c %a "$uki")" != 600 ]]; then
+      echo "booster: $uki carries secrets and can be read by other users, as its filesystem does not keep file modes; mount it readable by root only (fmask=0077,dmask=0077 for FAT)" >&2
+    fi
+  fi
   install -Dm644 "${kernel}/vmlinuz" "/boot/vmlinuz-${pkgbase}"
 }
 

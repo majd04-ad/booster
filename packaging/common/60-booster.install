@@ -33,3 +33,11 @@ fi
 
 
 booster build --force --kernel-version "$KERNEL_VERSION" "$output_path" || exit 1
+
+# booster creates an image that carries secrets, as the bond keys of Bluetooth
+# keyboards are, readable by root only. kernel-install does not keep that: it
+# installs the initrd, or the UKI it builds from it, readable by everyone.
+if [[ "$(stat -c %a "$output_path")" == 600 && -d "$KERNEL_INSTALL_BOOT_ROOT" &&
+      "$(stat -c %a "$KERNEL_INSTALL_BOOT_ROOT")" == *[1357] ]]; then
+    echo "booster: the initrd carries secrets, and kernel-install installs it, or the UKI built from it, readable by every user under $KERNEL_INSTALL_BOOT_ROOT; let only root into that directory (chmod 700, or fmask=0077,dmask=0077 for FAT)" >&2
+fi

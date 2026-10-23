@@ -21,6 +21,8 @@ import (
 type Image struct {
 	m sync.Mutex // synchronizes access to shared mutable state
 
+	path          string // where the image ends up
+	private       bool   // it carries secrets, and stays readable by its owner only
 	file          *renameio.PendingFile
 	compressor    io.Closer
 	out           *cpio.Writer
@@ -33,11 +35,11 @@ type Image struct {
 }
 
 func NewImage(path string, compression string, stripBinaries bool) (*Image, error) {
+	// The file is created readable by its owner only and stays that way
+	// until Close: it may come to carry secrets, and whoever opens a file
+	// while it is readable goes on reading it whatever its mode becomes.
 	file, err := renameio.TempFile("", path)
 	if err != nil {
-		return nil, err
-	}
-	if err := file.Chmod(0o644); err != nil {
 		return nil, err
 	}
 
@@ -66,12 +68,39 @@ func NewImage(path string, compression string, stripBinaries bool) (*Image, erro
 	out := cpio.NewWriter(compressor)
 
 	return &Image{
+		path:          path,
 		file:          file,
 		compressor:    compressor,
 		out:           out,
 		contains:      make(set),
 		stripBinaries: stripBinaries,
 	}, nil
+}
+
+// restrictPermissions keeps the image readable by its owner only, for an
+// image that carries secrets.
+func (img *Image) restrictPermissions() {
+	img.private = true
+}
+
+// setPermissions gives the finished image its mode, 0644 unless it carries
+// secrets.
+func (img *Image) setPermissions() error {
+	if !img.private {
+		return img.file.Chmod(0o644)
+	}
+	// A filesystem without file modes, as FAT, shows every file with the
+	// modes it was mounted with, and a chmod there succeeds and changes
+	// nothing.
+	fi, err := img.file.Stat()
+	if err != nil {
+		return err
+	}
+	if mode := fi.Mode().Perm(); mode&0o077 != 0 {
+		warning("%s carries secrets and can be read by other users (mode %04o), as its filesystem does not keep file modes; mount it readable by root only, with fmask=0077,dmask=0077 for FAT",
+			img.path, mode)
+	}
+	return nil
 }
 
 func (img *Image) Cleanup() {
@@ -90,6 +119,9 @@ func (img *Image) Close() error {
 		if err := img.compressor.Close(); err != nil {
 			return err
 		}
+	}
+	if err := img.setPermissions(); err != nil {
+		return err
 	}
 	return img.file.CloseAtomicallyReplace()
 }
