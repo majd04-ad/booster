@@ -461,6 +461,7 @@ func TestControllerRemoved(t *testing.T) {
 	go func() {
 		defer close(done)
 		classic.reconnectLoop(c.ad.addr, c.gone)
+		c.ad.le[0].run(c.ad.addr, c.gone)
 	}()
 	select {
 	case <-done:
