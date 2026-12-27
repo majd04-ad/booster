@@ -479,6 +479,17 @@ func generateInitRamfs(workDir string, opts Opts) (string, error) {
 	generatorArgs = append(generatorArgs, "--crypttab", crypttabArg)
 	generatorArgs = append(generatorArgs, output)
 	cmd := exec.Command(binariesDir+"/generator", generatorArgs...)
+	if opts.bluetoothDir != "" {
+		// The generator reads the pairings from /var/lib/bluetooth, which
+		// is root's. In a mount namespace of its own it finds the test's
+		// directory there, and nothing changes for the host.
+		args := append([]string{
+			"--user", "--map-root-user", "--mount",
+			"sh", "-c", `mount --bind "$1" "$2" && shift 2 && exec "$@"`, "sh",
+			opts.bluetoothDir, bluezStateDir, binariesDir + "/generator",
+		}, generatorArgs...)
+		cmd = exec.Command("unshare", args...)
+	}
 	if testing.Verbose() {
 		log.Print("Create booster.img with " + cmd.String())
 		cmd.Stdout = os.Stdout
@@ -550,6 +561,7 @@ type GeneratorConfig struct {
 	ZfsCachePath         string         `yaml:"zfs_cache_path"`
 	EnableFido2          bool           `yaml:"enable_fido2"`
 	EnablePlymouth       bool           `yaml:"enable_plymouth,omitempty"`
+	EnableBluetooth      bool           `yaml:"enable_bluetooth,omitempty"`
 }
 
 func generateBoosterConfig(output string, opts Opts) error {
@@ -589,6 +601,7 @@ func generateBoosterConfig(output string, opts Opts) error {
 	conf.ZfsCachePath = opts.zfsCachePath
 	conf.EnableFido2 = opts.enableFido2
 	conf.EnablePlymouth = opts.enablePlymouth
+	conf.EnableBluetooth = opts.bluetoothDir != ""
 	conf.Modules = opts.modules
 	conf.ModulesForceLoad = opts.modulesForceLoad
 
@@ -640,6 +653,7 @@ type Opts struct {
 	crypttabFile         string // path to host crypttab to bundle; overrides /etc/crypttab
 	enableFido2          bool
 	enablePlymouth       bool
+	bluetoothDir         string // enables Bluetooth, with this directory as BlueZ's state in place of /var/lib/bluetooth
 
 	// SSH remote-unlock options. Paths are passed through to the generator,
 	// which embeds the file contents into the initramfs config.
